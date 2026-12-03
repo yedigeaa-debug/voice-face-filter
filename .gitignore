@@ -9,8 +9,16 @@ dist-ssr/
 .env
 .env.*
 !.env.example
+local-gpu/.env
 
-# Large AI model weights (never commit to Git or Git LFS)
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Large AI model weights & cloned vendor engines (never commit to Git or Git LFS)
 *.onnx
 *.safetensors
 *.tflite
@@ -22,6 +30,9 @@ dist-ssr/
 checkpoints/
 models/
 character_cache/
+local-gpu/vendor/
+local-gpu/.venv/
+local-gpu/character_cache/
 
 # Editor & OS files
 .DS_Store

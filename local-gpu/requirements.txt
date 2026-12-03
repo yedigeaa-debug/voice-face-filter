@@ -1,0 +1,28 @@
+# Core runtime & camera
+numpy>=1.26.0,<2.1.0
+opencv-python>=4.9.0
+Pillow>=10.0.0
+scipy>=1.11.0
+scikit-image>=0.22.0
+tqdm>=4.66.0
+PyYAML>=6.0.1
+omegaconf>=2.3.0
+requests>=2.31.0
+python-dotenv>=1.0.1
+huggingface_hub>=0.25.0
+
+# Neural face animation (FasterLivePortrait ONNX runtime)
+onnxruntime>=1.19.0
+insightface>=0.7.3
+mediapipe>=0.10.14
+albumentations>=1.4.0
+
+# Voice capture & virtual camera output
+sounddevice>=0.4.7
+pyvirtualcam>=0.14.0
+
+# Optional local offline Whisper (uncomment based on your hardware):
+# Apple Silicon (Metal / CoreML) or AMD/Intel/CPU:
+# pywhispercpp>=1.2.0
+# NVIDIA CUDA GPUs:
+# faster-whisper>=1.0.3

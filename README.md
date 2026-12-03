@@ -1,6 +1,9 @@
 # VoiceFace Studio
 
-A zero-install, voice-controlled real-time webcam face-replacement studio built for **GitHub Pages** using **MediaPipe Face Landmarker**, **Three.js**, **Web Speech API**, and **FLUX.1 [schnell]** (Generate-Once, Animate-Live).
+A voice-controlled real-time webcam face-replacement project shipping **both tracks** in one repository:
+
+- **Track 1 (Root — Live on GitHub Pages)**: Zero-install browser studio powered by **MediaPipe Face Landmarker**, **Three.js**, **Web Speech / fal.ai Whisper**, and **FLUX.1 [schnell]**.
+- **Track 2 ([`local-gpu/`](local-gpu/README.md))**: Photorealistic full-head local neural portrait animation powered by **FasterLivePortrait**, **async Whisper voice control**, **FLUX.1 [schnell]**, and **`pyvirtualcam`** (OBS Virtual Camera for Zoom/Discord/Meet).
 
 ## Features
 
