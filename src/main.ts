@@ -21,6 +21,7 @@ import {
 import {
   generateCharacterPortrait,
   importLocalPortraitFile,
+  transcribeAudioWithFal,
 } from './ai/portraitGenerator';
 import { VoiceController, parseVoiceCommand } from './voice/voiceController';
 import type {
@@ -82,6 +83,21 @@ class VoiceFaceApp {
       onStateChange: (state, detail) => this.handleSpeechState(state, detail),
       onInterimTranscript: (text) => this.updateInterimCaption(text),
       onCommand: (cmd) => void this.executeCharacterQuery(cmd.characterQuery, cmd.isReset),
+      onHandsFreeChange: (enabled) => {
+        this.handsFreeEnabled = enabled;
+        const btn = $('btn-handsfree');
+        btn.textContent = `Hey Filter: ${enabled ? 'On' : 'Off'}`;
+        btn.classList.toggle('active', enabled);
+      },
+      transcribeAudioFallback: (blob) => {
+        const liveConfig: ApiConfig = {
+          provider: ($('api-provider') as HTMLSelectElement).value as ApiProvider,
+          falApiKey: ($('fal-api-key') as HTMLInputElement).value.trim(),
+          proxyUrl: ($('proxy-url') as HTMLInputElement).value.trim(),
+          proxyAuthToken: ($('proxy-token') as HTMLInputElement).value.trim(),
+        };
+        return transcribeAudioWithFal(blob, liveConfig);
+      },
     });
 
     this.bindUi();
@@ -137,14 +153,7 @@ class VoiceFaceApp {
     // Voice & Command Dock
     $('btn-ptt').addEventListener('click', () => this.voice.togglePushToTalk());
     $('btn-handsfree').addEventListener('click', () => {
-      this.handsFreeEnabled = !this.handsFreeEnabled;
-      this.voice.setHandsFreeMode(this.handsFreeEnabled);
-      const btn = $('btn-handsfree');
-      btn.textContent = `Hey Filter: ${this.handsFreeEnabled ? 'On' : 'Off'}`;
-      btn.classList.toggle('active', this.handsFreeEnabled);
-      if (this.handsFreeEnabled) {
-        this.showToast('Hands-free active — say "Hey Filter, turn me into a pirate cat"');
-      }
+      this.voice.setHandsFreeMode(!this.handsFreeEnabled);
     });
 
     const commandForm = $('command-form') as HTMLFormElement;
@@ -483,6 +492,16 @@ class VoiceFaceApp {
       meta.className = 'portrait-card-meta';
       meta.textContent = record.displayName;
 
+      const regenBtn = document.createElement('button');
+      regenBtn.type = 'button';
+      regenBtn.className = 'portrait-regen';
+      regenBtn.title = 'Regenerate fresh photorealistic portrait';
+      regenBtn.textContent = '↻';
+      regenBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void this.executeCharacterQuery(record.displayName, false, true);
+      });
+
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'portrait-delete';
@@ -493,7 +512,7 @@ class VoiceFaceApp {
         void this.handleDeletePortrait(record.key);
       });
 
-      card.append(img, meta, delBtn);
+      card.append(img, meta, regenBtn, delBtn);
       card.addEventListener('click', () => {
         void this.applyPortraitRecord(record);
         this.showToast(`Loaded cached portrait: ${record.displayName} ($0)`);
@@ -552,26 +571,32 @@ class VoiceFaceApp {
    * 3. IndexedDB cache hit -> instant $0 switch
    * 4. Cache miss -> async FLUX.1 [schnell] generation (never freezes 30-60 FPS loop!)
    */
-  private async executeCharacterQuery(query: string, isReset: boolean): Promise<void> {
+  private async executeCharacterQuery(
+    query: string,
+    isReset: boolean,
+    forceRegenerate = false
+  ): Promise<void> {
     if (isReset) {
       this.selectPreset('none');
       this.showToast('Filter cleared — back to original camera.');
       return;
     }
 
-    const matchedPreset = matchPresetByQuery(query);
-    if (matchedPreset) {
-      this.selectPreset(matchedPreset.id);
-      this.showToast(`Switched to preset: ${matchedPreset.name}`);
-      return;
-    }
+    if (!forceRegenerate) {
+      const matchedPreset = matchPresetByQuery(query);
+      if (matchedPreset) {
+        this.selectPreset(matchedPreset.id);
+        this.showToast(`Switched to preset: ${matchedPreset.name}`);
+        return;
+      }
 
-    // Check IndexedDB cache first ($0 instant switch)
-    const cached = await getCachedPortrait(query);
-    if (cached) {
-      await this.applyPortraitRecord(cached);
-      this.showToast(`Instant cache hit: ${cached.displayName} ($0)`);
-      return;
+      // Check IndexedDB cache first ($0 instant switch)
+      const cached = await getCachedPortrait(query);
+      if (cached) {
+        await this.applyPortraitRecord(cached);
+        this.showToast(`Instant cache hit: ${cached.displayName} ($0)`);
+        return;
+      }
     }
 
     // Cache miss -> call AI generator asynchronously while webcam keeps running smoothly
@@ -716,6 +741,9 @@ class VoiceFaceApp {
     if (state === 'listening') {
       pttBtn.classList.add('listening');
       pttLabel.textContent = 'Listening...';
+    } else if (state === 'processing') {
+      pttBtn.classList.remove('listening');
+      pttLabel.textContent = 'Transcribing...';
     } else {
       pttBtn.classList.remove('listening');
       pttLabel.textContent = 'Push to Talk';

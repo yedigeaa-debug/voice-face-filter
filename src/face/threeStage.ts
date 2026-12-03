@@ -4,6 +4,7 @@ import {
   FACE_VERTEX_COUNT,
   computeCanonicalFaceUvs,
   getFaceMeshTopology,
+  orientTrianglesCCW,
   type FaceMeshTopology,
 } from './faceTopology';
 import {
@@ -26,12 +27,15 @@ const FACE_VERTEX_SHADER = /* glsl */ `
   varying float vEdgeWeight;
   varying vec3 vNormalView;
   varying vec3 vPos;
+  varying float vTopFade;
 
   void main() {
     vUv = uv;
     vEdgeWeight = aEdgeWeight;
     vPos = position;
     vNormalView = normalize(normalMatrix * normal);
+    // Gentle hairline fade near top of face UV so bangs/hair blend seamlessly
+    vTopFade = 1.0 - smoothstep(0.72, 0.90, uv.y) * 0.45;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }
 `;
@@ -47,39 +51,39 @@ const FACE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uJawOpen;
   uniform float uBrowUp;
   uniform float uFadeIn;
+  uniform vec3 uCamTint;
 
   varying vec2 vUv;
   varying float vEdgeWeight;
   varying vec3 vNormalView;
   varying vec3 vPos;
+  varying float vTopFade;
 
   void main() {
     vec4 tex = texture2D(uTexture, vUv);
     vec3 col = tex.rgb;
     float alpha = tex.a;
 
-    // Gentle 3D contour shading derived from real-time face mesh normals
     vec3 n = normalize(vNormalView);
     if (!gl_FrontFacing) n = -n;
-    vec3 lightDir = normalize(vec3(0.25, 0.35, 1.0));
+    vec3 lightDir = normalize(vec3(0.2, 0.35, 1.0));
     float ndotl = clamp(dot(n, lightDir), 0.0, 1.0);
-    float shading = mix(0.76, 1.12, ndotl);
-    float fresnel = pow(1.0 - clamp(abs(n.z), 0.0, 1.0), 2.2);
+    float fresnel = pow(1.0 - clamp(abs(n.z), 0.0, 1.0), 2.4);
 
     if (uFxMode == 0) {
-      // Natural portrait / stylized AR texture with subtle studio depth
-      col *= shading;
-      col += uAccentColor * fresnel * uRimStrength * 0.25;
+      // Photorealistic portrait / natural AR: keep smooth real photo shading
+      // without polygonal facets, gently harmonized to live webcam room lighting.
+      col *= mix(vec3(1.0), uCamTint, 0.32);
     } else if (uFxMode == 1) {
       // Cyberpunk Samurai: neon pulse + subtle armor scanlines + brow-reactive visor flare
-      col *= mix(0.85, 1.2, ndotl);
+      col *= mix(0.86, 1.16, ndotl);
       float scan = 0.5 + 0.5 * sin(vUv.y * 180.0 - uTime * 6.0);
       col += uAccentColor * scan * 0.06;
       col += vec3(1.0, 0.0, 0.48) * fresnel * (0.45 + uBrowUp * 0.55);
       col += uAccentColor * uJawOpen * 0.14;
     } else if (uFxMode == 2) {
       // Ice Wizard: translucent frosted crystal + shimmering glacial fresnel
-      col *= mix(0.82, 1.25, ndotl);
+      col *= mix(0.84, 1.2, ndotl);
       float shimmer = 0.5 + 0.5 * sin((vUv.x * 24.0 + vUv.y * 18.0) + uTime * 3.5);
       col += vec3(0.75, 0.94, 1.0) * fresnel * (0.65 + shimmer * 0.3 + uJawOpen * 0.35);
       alpha *= 0.92;
@@ -87,12 +91,12 @@ const FACE_FRAGMENT_SHADER = /* glsl */ `
       // Golden Pharaoh: metallic specular sheen
       vec3 halfVec = normalize(lightDir + vec3(0.0, 0.0, 1.0));
       float spec = pow(max(dot(n, halfVec), 0.0), 18.0);
-      col *= mix(0.72, 1.18, ndotl);
-      col += vec3(1.0, 0.93, 0.6) * spec * 0.55;
-      col += uAccentColor * fresnel * 0.35;
+      col *= mix(0.76, 1.16, ndotl);
+      col += vec3(1.0, 0.93, 0.6) * spec * 0.5;
+      col += uAccentColor * fresnel * 0.32;
     } else if (uFxMode == 4) {
       // Neon Kitsune: satin porcelain + crimson spirit rim glow
-      col *= mix(0.85, 1.12, ndotl);
+      col *= mix(0.88, 1.12, ndotl);
       float pulse = 0.5 + 0.5 * sin(uTime * 4.0);
       col += uAccentColor * fresnel * (0.35 + pulse * 0.25 + uBrowUp * 0.35);
     } else if (uFxMode == 5) {
@@ -104,9 +108,12 @@ const FACE_FRAGMENT_SHADER = /* glsl */ `
       alpha *= (0.48 + scan * 0.32 + fresnel * 0.25);
     }
 
-    // Smooth radial edge feathering around the face oval perimeter
-    float featherSpan = max(0.06, uEdgeFeather);
+    // Smooth radial edge feathering around the face oval perimeter & hairline
+    float featherSpan = max(0.12, uEdgeFeather);
     float edgeAlpha = smoothstep(0.0, featherSpan, vEdgeWeight);
+    if (uFxMode == 0) {
+      edgeAlpha = pow(edgeAlpha, 0.85) * mix(1.0, vTopFade, 0.55);
+    }
 
     float finalAlpha = alpha * edgeAlpha * uOpacity * uFadeIn;
     if (finalAlpha < 0.004) discard;
@@ -145,6 +152,10 @@ export class ThreeFaceStage {
   private fadeProgress = 1;
   private lastCutoutKey = '';
   private startTime = performance.now();
+  private indicesOriented = false;
+  private lightSampleCanvas = document.createElement('canvas');
+  private lightSampleCtx: CanvasRenderingContext2D | null = null;
+  private lastLightSampleMs = 0;
 
   constructor(canvas: HTMLCanvasElement, initialSettings: RenderSettings) {
     this.canvas = canvas;
@@ -220,8 +231,13 @@ export class ThreeFaceStage {
         uJawOpen: { value: 0 },
         uBrowUp: { value: 0 },
         uFadeIn: { value: 1 },
+        uCamTint: { value: new THREE.Vector3(1, 1, 1) },
       },
     });
+
+    this.lightSampleCanvas.width = 16;
+    this.lightSampleCanvas.height = 16;
+    this.lightSampleCtx = this.lightSampleCanvas.getContext('2d', { willReadFrequently: true });
 
     this.faceMesh = new THREE.Mesh(this.faceGeometry, this.faceMaterial);
     this.faceMesh.visible = false;
@@ -343,6 +359,7 @@ export class ThreeFaceStage {
     }
 
     this.faceGeometry.setIndex(new THREE.BufferAttribute(merged, 1));
+    this.indicesOriented = false;
   }
 
   setPreset(presetId: PresetId): void {
@@ -469,6 +486,16 @@ export class ThreeFaceStage {
       return;
     }
 
+    // Orient every triangle CCW once so vertex normals are 100% smooth (zero low-poly facets)
+    if (!this.indicesOriented) {
+      const idxAttr = this.faceGeometry.getIndex();
+      if (idxAttr) {
+        const oriented = orientTrianglesCCW(idxAttr.array as Uint16Array, landmarks);
+        this.faceGeometry.setIndex(new THREE.BufferAttribute(oriented, 1));
+        this.indicesOriented = true;
+      }
+    }
+
     // Calibrate fixed per-vertex canonical UVs once on the first neutral/frontal frame
     // so textures never slide when the user opens their mouth or turns their head.
     if (!this.canonicalUvs) {
@@ -476,6 +503,13 @@ export class ThreeFaceStage {
       if (!this.customPortraitUvs) {
         this.applyUvBuffer(this.canonicalUvs);
       }
+    }
+
+    // Gently match ambient webcam room illumination every ~180ms for natural portrait blending
+    const nowMs = performance.now();
+    if (video && nowMs - this.lastLightSampleMs > 180) {
+      this.lastLightSampleMs = nowMs;
+      this.sampleWebcamLighting(video, landmarks);
     }
 
     const { planeW, planeH } = this.updateMeshPositions(landmarks);
@@ -533,10 +567,10 @@ export class ThreeFaceStage {
       let y = (0.5 - lm.y) * planeH;
       const z = -lm.z * planeW * 0.85;
 
-      // Expand outer perimeter vertices slightly (~5%) while keeping eyes/nose/mouth exact
+      // Slight 1.5% outer perimeter fit keeps edges crisp without pulling in background
       const edgeFactor = 1 - edgeWeights[i]; // 1 at outer oval, 0 inside face
       if (edgeFactor > 0) {
-        const expand = 1 + edgeFactor * 0.055;
+        const expand = 1 + edgeFactor * 0.015;
         x = cx + (x - cx) * expand;
         y = cy + (y - cy) * expand;
       }
@@ -581,6 +615,49 @@ export class ThreeFaceStage {
     this.accessoryAnchor.position.copy(glabella);
     this.accessoryAnchor.quaternion.setFromRotationMatrix(rotMatrix);
     this.accessoryAnchor.scale.setScalar(faceWidth);
+  }
+
+  private sampleWebcamLighting(video: HTMLVideoElement, landmarks: Point3D[]): void {
+    if (!this.lightSampleCtx || video.videoWidth === 0 || video.videoHeight === 0) return;
+    const left = landmarks[234];
+    const right = landmarks[454];
+    const top = landmarks[10];
+    const bot = landmarks[152];
+    if (!left || !right || !top || !bot) return;
+
+    const sx = Math.max(0, Math.min(left.x, right.x) * video.videoWidth);
+    const sy = Math.max(0, Math.min(top.y, bot.y) * video.videoHeight);
+    const sw = Math.max(16, Math.abs(right.x - left.x) * video.videoWidth);
+    const sh = Math.max(16, Math.abs(bot.y - top.y) * video.videoHeight);
+
+    try {
+      this.lightSampleCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 16, 16);
+      const pixels = this.lightSampleCtx.getImageData(0, 0, 16, 16).data;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      const n = pixels.length / 4;
+      for (let i = 0; i < pixels.length; i += 4) {
+        r += pixels[i];
+        g += pixels[i + 1];
+        b += pixels[i + 2];
+      }
+      r /= n * 255;
+      g /= n * 255;
+      b /= n * 255;
+
+      // Normalize around studio neutral (~0.55 luminance) and clamp softly
+      const avg = Math.max(0.15, (r + g + b) / 3);
+      const gain = Math.min(1.18, Math.max(0.72, avg / 0.52));
+      const tr = Math.min(1.18, Math.max(0.75, (r / avg) * gain));
+      const tg = Math.min(1.18, Math.max(0.75, (g / avg) * gain));
+      const tb = Math.min(1.18, Math.max(0.75, (b / avg) * gain));
+
+      const tint = this.faceMaterial.uniforms.uCamTint.value as THREE.Vector3;
+      tint.lerp(new THREE.Vector3(tr, tg, tb), 0.25);
+    } catch {
+      // ignore cross-origin or empty frame errors
+    }
   }
 
   captureSnapshotDataUrl(): string {

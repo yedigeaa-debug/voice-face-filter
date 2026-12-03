@@ -5,7 +5,7 @@ const DB_VERSION = 1;
 const STORE_PORTRAITS = 'portraits';
 
 const LS_API_CONFIG_KEY = 'vff_byok_config_v1';
-const LS_RENDER_SETTINGS_KEY = 'vff_render_settings_v2';
+const LS_RENDER_SETTINGS_KEY = 'vff_render_settings_v3';
 
 export const DEFAULT_API_CONFIG: ApiConfig = {
   provider: 'fal',
@@ -17,7 +17,7 @@ export const DEFAULT_API_CONFIG: ApiConfig = {
 export const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   mirrored: true,
   maskOpacity: 0.98,
-  edgeFeather: 0.25,
+  edgeFeather: 0.58,
   smoothing: 0.3,
   cutoutEyes: false,
   cutoutMouth: false,

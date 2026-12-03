@@ -186,16 +186,62 @@ export function computeCanonicalFaceUvs(landmarks: Point3D[]): Float32Array {
 }
 
 /**
+ * Orients every triangle (a, b, c) strictly counter-clockwise in 2D screen space
+ * (positive signed area in X-right, Y-up coordinates) so vertex normals are 100%
+ * smooth and consistent — eliminating faceted alternating light/dark triangles.
+ */
+export function orientTrianglesCCW(indices: Uint16Array, landmarks: Point3D[]): Uint16Array {
+  const oriented = new Uint16Array(indices.length);
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i];
+    const b = indices[i + 1];
+    const c = indices[i + 2];
+    const pa = landmarks[a];
+    const pb = landmarks[b];
+    const pc = landmarks[c];
+    if (pa && pb && pc) {
+      // Screen coords: x goes right, y goes UP (1 - lm.y)
+      const ax = pa.x;
+      const ay = 1 - pa.y;
+      const bx = pb.x;
+      const by = 1 - pb.y;
+      const cx = pc.x;
+      const cy = 1 - pc.y;
+      const cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+      if (cross < 0) {
+        oriented[i] = a;
+        oriented[i + 1] = c;
+        oriented[i + 2] = b;
+        continue;
+      }
+    }
+    oriented[i] = a;
+    oriented[i + 1] = b;
+    oriented[i + 2] = c;
+  }
+  return oriented;
+}
+
+/**
  * Converts 478 normalized portrait image landmarks directly into WebGL UV coordinates
  * so every eye, brow, nose, and lip vertex aligns pixel-for-pixel to the generated portrait.
+ * Gently pulls outermost oval UVs inward by ~3% toward the face center so studio background
+ * pixels never bleed onto the jawline or cheeks.
  */
 export function landmarksToPortraitUvs(portraitLandmarks: Point3D[]): number[] {
+  const topology = getFaceMeshTopology();
   const uvs = new Array<number>(FACE_VERTEX_COUNT * 2).fill(0.5);
   const count = Math.min(portraitLandmarks.length, FACE_VERTEX_COUNT);
+  const center = portraitLandmarks[168] ?? portraitLandmarks[1] ?? { x: 0.5, y: 0.5, z: 0 };
+
   for (let i = 0; i < count; i++) {
     const lm = portraitLandmarks[i];
-    uvs[i * 2] = Math.min(1, Math.max(0, lm.x));
-    uvs[i * 2 + 1] = Math.min(1, Math.max(0, 1 - lm.y));
+    const edgeFactor = 1 - topology.edgeWeights[i]; // 1 at outer oval, 0 deep inside face
+    const inset = edgeFactor * 0.035;
+    const x = lm.x + (center.x - lm.x) * inset;
+    const y = lm.y + (center.y - lm.y) * inset;
+    uvs[i * 2] = Math.min(1, Math.max(0, x));
+    uvs[i * 2 + 1] = Math.min(1, Math.max(0, 1 - y));
   }
   return uvs;
 }

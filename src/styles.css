@@ -759,18 +759,27 @@ select:focus-visible {
   text-overflow: ellipsis;
 }
 
+.portrait-regen,
 .portrait-delete {
   position: absolute;
   top: 6px;
-  right: 6px;
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: rgba(6, 9, 18, 0.78);
-  color: #fda4af;
+  background: rgba(6, 9, 18, 0.8);
   font-size: 13px;
   display: grid;
   place-items: center;
+}
+
+.portrait-delete {
+  right: 6px;
+  color: #fda4af;
+}
+
+.portrait-regen {
+  right: 32px;
+  color: #7dd3fc;
 }
 
 /* Forms & Inputs */

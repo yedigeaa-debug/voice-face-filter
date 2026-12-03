@@ -9,14 +9,13 @@ import { normalizeCharacterKey } from '../storage/portraitCache';
 export function buildPortraitPrompt(characterName: string): string {
   const sanitized = characterName.trim().slice(0, 120);
   return [
-    `front-facing symmetrical studio portrait illustration of ${sanitized}`,
-    'stylized expressive character art',
-    'looking directly at camera',
+    `photorealistic close-up front-facing studio portrait photograph of ${sanitized}`,
+    'looking straight into the camera',
     'neutral relaxed expression',
-    'even soft front studio lighting',
+    'natural realistic skin texture and lighting',
+    'even soft diffused studio light',
     'centered head and shoulders filling frame',
-    'clean solid neutral background',
-    'sharp focus, high detail',
+    '85mm DSLR portrait photography, sharp focus, ultra realistic',
   ].join(', ');
 }
 
@@ -198,6 +197,53 @@ export async function importLocalPortraitFile(
     createdAt: Date.now(),
     source: 'upload',
   };
+}
+
+/**
+ * Transcribes a short Push-to-Talk audio clip via fal.ai Wizper (Whisper v3 Turbo)
+ * so voice control works reliably even on browsers where Google Web Speech API fails
+ * (e.g. Brave, Arc, Firefox, or restricted Chromium builds).
+ */
+export async function transcribeAudioWithFal(
+  audioBlob: Blob,
+  config: ApiConfig
+): Promise<string> {
+  const key = config.falApiKey.trim().replace(/^(?:Key|Bearer)\s+/i, '');
+  if (!key) {
+    throw new Error('Add your fal.ai API key in AI Studio to use Whisper voice transcription.');
+  }
+
+  const audioDataUrl = await blobToDataUrl(audioBlob);
+
+  const callEndpoint = async (endpoint: string): Promise<string> => {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Key ${key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        audio_url: audioDataUrl,
+        task: 'transcribe',
+        language: 'en',
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      text?: string;
+      detail?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.detail || data.error || `Whisper HTTP ${res.status}`);
+    }
+    return (data.text ?? '').trim();
+  };
+
+  try {
+    return await callEndpoint('https://fal.run/fal-ai/wizper');
+  } catch {
+    return await callEndpoint('https://fal.run/fal-ai/whisper');
+  }
 }
 
 function toTitleCase(input: string): string {

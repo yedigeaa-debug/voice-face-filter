@@ -128,6 +128,8 @@ export interface VoiceControllerCallbacks {
   onStateChange: (state: SpeechState, detail?: string) => void;
   onInterimTranscript: (text: string) => void;
   onCommand: (command: VoiceCommandResult) => void;
+  onHandsFreeChange?: (enabled: boolean) => void;
+  transcribeAudioFallback?: (audioBlob: Blob) => Promise<string>;
 }
 
 export class VoiceController {
@@ -139,6 +141,14 @@ export class VoiceController {
   private lastTranscript = '';
   private firedCommandThisSession = false;
 
+  // Fallback MediaRecorder + fal.ai Whisper engine when Web Speech API is unavailable
+  // or blocked (common in Brave, Arc, Firefox, or macOS without Google speech access).
+  private useWhisperFallback = false;
+  private mediaRecorder: MediaRecorder | null = null;
+  private micStream: MediaStream | null = null;
+  private recordedChunks: Blob[] = [];
+  private autoStopTimer: number | null = null;
+
   constructor(callbacks: VoiceControllerCallbacks) {
     this.callbacks = callbacks;
     const win = window as unknown as {
@@ -149,6 +159,17 @@ export class VoiceController {
   }
 
   async init(): Promise<{ supported: boolean; localOnDevice: boolean }> {
+    const hasMicRecorder =
+      typeof navigator !== 'undefined' &&
+      Boolean(navigator.mediaDevices?.getUserMedia) &&
+      typeof MediaRecorder !== 'undefined';
+
+    if (!this.SpeechCtor && hasMicRecorder && this.callbacks.transcribeAudioFallback) {
+      this.useWhisperFallback = true;
+      this.callbacks.onStateChange('idle');
+      return { supported: true, localOnDevice: false };
+    }
+
     if (!this.SpeechCtor) {
       this.callbacks.onStateChange(
         'unsupported',
@@ -162,15 +183,32 @@ export class VoiceController {
   }
 
   isSupported(): boolean {
-    return this.SpeechCtor !== null;
+    return this.SpeechCtor !== null || this.useWhisperFallback;
   }
 
   getIsListening(): boolean {
     return this.isListening;
   }
 
+  private disableHandsFree(): void {
+    if (this.handsFreeMode) {
+      this.handsFreeMode = false;
+      this.callbacks.onHandsFreeChange?.(false);
+    }
+  }
+
   setHandsFreeMode(enabled: boolean): void {
+    if (enabled && this.useWhisperFallback) {
+      this.disableHandsFree();
+      this.callbacks.onStateChange(
+        'error',
+        'Browser continuous speech is unavailable here — use Push to Talk (Space) with Whisper Mic.'
+      );
+      return;
+    }
+
     this.handsFreeMode = enabled;
+    this.callbacks.onHandsFreeChange?.(enabled);
     if (enabled) {
       this.startListening();
     } else if (this.isListening) {
@@ -190,7 +228,7 @@ export class VoiceController {
     } else if (this.handsFreeMode) {
       this.callbacks.onStateChange(
         'listening',
-        `Heard "${trimmed}" — start with "Hey Filter, ..." or use Push to Talk.`
+        `Heard "${trimmed}" — say "Hey Filter, ${trimmed}" or click Push to Talk.`
       );
     } else {
       this.callbacks.onStateChange('idle', `Heard "${trimmed}"`);
@@ -198,11 +236,12 @@ export class VoiceController {
   }
 
   startListening(): void {
-    if (!this.SpeechCtor) {
-      this.callbacks.onStateChange('unsupported', 'Use the command input below');
+    if (this.isListening) return;
+
+    if (this.useWhisperFallback || !this.SpeechCtor) {
+      void this.startWhisperRecording();
       return;
     }
-    if (this.isListening) return;
 
     const rec = new this.SpeechCtor();
     rec.lang = 'en-US';
@@ -240,7 +279,6 @@ export class VoiceController {
       if (finalChunk.trim()) {
         this.callbacks.onInterimTranscript('');
         this.dispatchTranscript(finalChunk);
-        // In Push-to-Talk mode, stop immediately once we have a final command
         if (!this.handsFreeMode) {
           try {
             rec.stop();
@@ -260,23 +298,48 @@ export class VoiceController {
         this.callbacks.onStateChange('idle');
         return;
       }
+
+      // If browser Web Speech service is blocked (e.g. Brave/Arc/network error),
+      // switch automatically to MediaRecorder + fal.ai Whisper!
+      if (
+        (event.error === 'network' || event.error === 'service-not-allowed') &&
+        this.callbacks.transcribeAudioFallback
+      ) {
+        const wasHandsFree = this.handsFreeMode;
+        this.disableHandsFree();
+        this.useWhisperFallback = true;
+        if (wasHandsFree) {
+          this.callbacks.onStateChange(
+            'error',
+            'Browser speech service unavailable — switched Push to Talk to fal.ai Whisper Mic. Click Push to Talk (or Space), speak, then click Stop.'
+          );
+        } else {
+          // Immediately start Whisper recording for this Push-to-Talk press!
+          void this.startWhisperRecording();
+        }
+        return;
+      }
+
       if (event.error === 'no-speech') {
         if (!this.handsFreeMode) {
           this.callbacks.onStateChange(
             'error',
-            'No speech heard — check browser mic permissions or type in the bar below.'
+            'No speech heard — check mic permission or click Push to Talk again.'
           );
         } else {
           this.callbacks.onStateChange('idle');
         }
         return;
       }
+
+      if (event.error === 'not-allowed') {
+        this.disableHandsFree();
+      }
+
       const message =
-        event.error === 'not-allowed' || event.error === 'service-not-allowed'
-          ? 'Microphone permission blocked — allow mic access in browser/macOS settings.'
-          : event.error === 'network'
-            ? 'Browser speech service network error — try Chrome/Safari or type in the bar below.'
-            : `Voice error: ${event.error}`;
+        event.error === 'not-allowed'
+          ? 'Microphone permission blocked — allow mic access in browser & macOS System Settings.'
+          : `Voice error: ${event.error}`;
       this.callbacks.onStateChange('error', message);
     };
 
@@ -284,8 +347,6 @@ export class VoiceController {
       this.isListening = false;
       this.callbacks.onInterimTranscript('');
 
-      // Important for macOS Chrome/Safari: if recognition stops before emitting isFinal,
-      // still execute the last heard interim transcript so speech never gets dropped!
       if (!this.firedCommandThisSession && this.lastTranscript.trim()) {
         const pending = this.lastTranscript;
         this.lastTranscript = '';
@@ -297,7 +358,7 @@ export class VoiceController {
           if (this.handsFreeMode && !this.isListening) {
             this.startListening();
           }
-        }, 350);
+        }, 400);
       } else {
         this.callbacks.onStateChange('idle');
       }
@@ -308,13 +369,116 @@ export class VoiceController {
       rec.start();
     } catch (err) {
       this.isListening = false;
+      this.disableHandsFree();
       const msg = err instanceof Error ? err.message : 'Could not start speech recognition';
       this.callbacks.onStateChange('error', msg);
     }
   }
 
+  private async startWhisperRecording(): Promise<void> {
+    if (!this.callbacks.transcribeAudioFallback) {
+      this.callbacks.onStateChange('unsupported', 'Use the text command bar below.');
+      return;
+    }
+
+    try {
+      this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+
+      const recorder = mimeType
+        ? new MediaRecorder(this.micStream, { mimeType })
+        : new MediaRecorder(this.micStream);
+
+      this.recordedChunks = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          this.recordedChunks.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        this.cleanupMicStream();
+        const chunks = this.recordedChunks;
+        this.recordedChunks = [];
+        this.isListening = false;
+        this.callbacks.onInterimTranscript('');
+
+        if (chunks.length === 0) {
+          this.callbacks.onStateChange('idle');
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        this.callbacks.onStateChange('processing', 'Transcribing voice via Whisper...');
+
+        void this.callbacks
+          .transcribeAudioFallback!(blob)
+          .then((text) => {
+            this.callbacks.onStateChange('idle');
+            if (!text) {
+              this.callbacks.onStateChange('error', 'Whisper heard silence — speak clearly closer to your mic.');
+              return;
+            }
+            this.dispatchTranscript(text);
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Voice transcription failed';
+            this.callbacks.onStateChange('error', msg);
+          });
+      };
+
+      this.mediaRecorder = recorder;
+      this.isListening = true;
+      recorder.start();
+
+      this.callbacks.onStateChange(
+        'listening',
+        'Recording (Whisper Mic)... speak now, then click Stop (or release Space)'
+      );
+      this.callbacks.onInterimTranscript('🎤 Recording voice... click Listening to send');
+
+      // Safety auto-stop at 7 seconds so clips stay fast & tiny
+      this.autoStopTimer = window.setTimeout(() => {
+        if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+          this.stopListening();
+        }
+      }, 7000);
+    } catch (err) {
+      this.isListening = false;
+      this.cleanupMicStream();
+      const msg = err instanceof Error ? err.message : 'Microphone access denied';
+      this.callbacks.onStateChange('error', `Mic error: ${msg}`);
+    }
+  }
+
+  private cleanupMicStream(): void {
+    if (this.autoStopTimer !== null) {
+      window.clearTimeout(this.autoStopTimer);
+      this.autoStopTimer = null;
+    }
+    if (this.micStream) {
+      this.micStream.getTracks().forEach((t) => t.stop());
+      this.micStream = null;
+    }
+  }
+
   stopListening(): void {
-    this.handsFreeMode = false;
+    this.disableHandsFree();
+
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      try {
+        this.mediaRecorder.stop();
+      } catch {
+        this.cleanupMicStream();
+      }
+      this.isListening = false;
+      return;
+    }
+
     if (this.recognition && this.isListening) {
       try {
         this.recognition.stop();
@@ -329,13 +493,14 @@ export class VoiceController {
     if (this.isListening) {
       this.stopListening();
     } else {
-      this.handsFreeMode = false;
+      this.disableHandsFree();
       this.startListening();
     }
   }
 
   dispose(): void {
-    this.handsFreeMode = false;
+    this.disableHandsFree();
+    this.cleanupMicStream();
     try {
       this.recognition?.abort();
     } catch {
