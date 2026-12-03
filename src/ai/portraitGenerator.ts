@@ -199,6 +199,43 @@ export async function importLocalPortraitFile(
   };
 }
 
+async function uploadAudioToFalCdn(audioBlob: Blob, falKey: string): Promise<string> {
+  const mime = (audioBlob.type || 'audio/webm').split(';')[0];
+  const ext = mime.includes('mp4') ? 'm4a' : mime.includes('wav') ? 'wav' : 'webm';
+
+  const initRes = await fetch(
+    'https://rest.alpha.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Key ${falKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        file_name: `voice_command.${ext}`,
+        content_type: mime,
+      }),
+    }
+  );
+  if (!initRes.ok) {
+    throw new Error(`fal storage initiate HTTP ${initRes.status}`);
+  }
+  const initData = (await initRes.json()) as { upload_url?: string; file_url?: string };
+  if (!initData.upload_url || !initData.file_url) {
+    throw new Error('fal storage did not return upload_url/file_url');
+  }
+
+  const putRes = await fetch(initData.upload_url, {
+    method: 'PUT',
+    headers: { 'Content-Type': mime },
+    body: audioBlob,
+  });
+  if (!putRes.ok) {
+    throw new Error(`fal storage upload HTTP ${putRes.status}`);
+  }
+  return initData.file_url;
+}
+
 /**
  * Transcribes a short Push-to-Talk audio clip via fal.ai Wizper (Whisper v3 Turbo)
  * so voice control works reliably even on browsers where Google Web Speech API fails
@@ -213,7 +250,7 @@ export async function transcribeAudioWithFal(
     throw new Error('Add your fal.ai API key in AI Studio to use Whisper voice transcription.');
   }
 
-  const audioDataUrl = await blobToDataUrl(audioBlob);
+  const audioUrl = await uploadAudioToFalCdn(audioBlob, key);
 
   const callEndpoint = async (endpoint: string): Promise<string> => {
     const res = await fetch(endpoint, {
@@ -223,7 +260,7 @@ export async function transcribeAudioWithFal(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        audio_url: audioDataUrl,
+        audio_url: audioUrl,
         task: 'transcribe',
         language: 'en',
       }),

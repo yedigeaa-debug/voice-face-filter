@@ -5,7 +5,6 @@ and portrait-generation worker thread so the live webcam loop NEVER freezes.
 
 from __future__ import annotations
 
-import base64
 import io
 import os
 import queue
@@ -151,6 +150,41 @@ class SpeechTranscriber:
         segments, _ = self._local_model.transcribe(io.BytesIO(wav_bytes), language="en")
         return " ".join(seg.text.strip() for seg in segments).strip()
 
+    def _upload_to_fal_cdn(self, wav_bytes: bytes, fal_key: str) -> str:
+        """Uploads a short WAV clip to fal.ai CDN storage and returns its file_url."""
+        init_resp = requests.post(
+            "https://rest.alpha.fal.ai/storage/upload/initiate",
+            params={"storage_type": "fal-cdn-v3"},
+            headers={
+                "Authorization": f"Key {fal_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "file_name": "voice_command.wav",
+                "content_type": "audio/wav",
+            },
+            timeout=20,
+        )
+        if not init_resp.ok:
+            raise RuntimeError(
+                f"fal storage initiate HTTP {init_resp.status_code}: {init_resp.text[:200]}"
+            )
+        payload = init_resp.json()
+        upload_url = payload.get("upload_url")
+        file_url = payload.get("file_url")
+        if not upload_url or not file_url:
+            raise RuntimeError(f"Unexpected fal storage response: {payload}")
+
+        put_resp = requests.put(
+            upload_url,
+            headers={"Content-Type": "audio/wav"},
+            data=wav_bytes,
+            timeout=25,
+        )
+        if not put_resp.ok:
+            raise RuntimeError(f"fal storage PUT HTTP {put_resp.status_code}: {put_resp.text[:200]}")
+        return str(file_url)
+
     def _transcribe_fal_wizper(self, wav_bytes: bytes) -> str:
         fal_key = os.getenv("FAL_KEY", "").strip()
         if not fal_key:
@@ -159,20 +193,26 @@ class SpeechTranscriber:
                 "Set FAL_KEY in local-gpu/.env or install pywhispercpp."
             )
         fal_key = re.sub(r"^(?:Key|Bearer)\s+", "", fal_key, flags=re.IGNORECASE)
-        data_uri = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
 
-        resp = requests.post(
-            "https://fal.run/fal-ai/wizper",
-            headers={
-                "Authorization": f"Key {fal_key}",
-                "Content-Type": "application/json",
-            },
-            json={"audio_url": data_uri, "task": "transcribe", "language": "en"},
-            timeout=25,
-        )
-        if not resp.ok:
-            raise RuntimeError(f"fal Wizper HTTP {resp.status_code}: {resp.text[:200]}")
-        return str(resp.json().get("text", "")).strip()
+        audio_url = self._upload_to_fal_cdn(wav_bytes, fal_key)
+
+        last_err: Optional[Exception] = None
+        for endpoint in ("https://fal.run/fal-ai/wizper", "https://fal.run/fal-ai/whisper"):
+            resp = requests.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Key {fal_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"audio_url": audio_url, "task": "transcribe", "language": "en"},
+                timeout=30,
+            )
+            if resp.ok:
+                return str(resp.json().get("text", "")).strip()
+            last_err = RuntimeError(f"fal Whisper HTTP {resp.status_code}: {resp.text[:200]}")
+
+        assert last_err is not None
+        raise last_err
 
 
 class AsyncCharacterWorker:
