@@ -96,13 +96,19 @@ export class LandmarkSmoother {
   private filtersY: OneEuroFilter[] = [];
   private filtersZ: OneEuroFilter[] = [];
   private output: Point3D[] = [];
-  private smoothingStrength = 0.55;
+  private smoothingStrength = 0.35;
+
+  private computeParams(): { minCutoff: number; beta: number } {
+    // Landmarks are in normalized [0, 1] screen coordinates (NOT pixels),
+    // so beta must be ~50-120 to eliminate phase lag immediately on fast head turns.
+    const minCutoff = 8.0 - this.smoothingStrength * 5.8; // 8.0 Hz down to 2.2 Hz at rest
+    const beta = 120.0 - this.smoothingStrength * 75.0; // 120 down to 45 for instant motion lock
+    return { minCutoff, beta };
+  }
 
   setSmoothing(strength: number): void {
     this.smoothingStrength = Math.min(1, Math.max(0, strength));
-    // Higher smoothing -> lower minCutoff, smaller beta
-    const minCutoff = 4.5 - this.smoothingStrength * 3.8; // 4.5 down to 0.7
-    const beta = 0.08 - this.smoothingStrength * 0.065; // 0.08 down to 0.015
+    const { minCutoff, beta } = this.computeParams();
     for (let i = 0; i < this.filtersX.length; i++) {
       this.filtersX[i].setParams(minCutoff, beta);
       this.filtersY[i].setParams(minCutoff, beta);
@@ -125,8 +131,7 @@ export class LandmarkSmoother {
 
     const count = landmarks.length;
     if (this.filtersX.length !== count) {
-      const minCutoff = 4.5 - this.smoothingStrength * 3.8;
-      const beta = 0.08 - this.smoothingStrength * 0.065;
+      const { minCutoff, beta } = this.computeParams();
       this.filtersX = Array.from({ length: count }, () => new OneEuroFilter(minCutoff, beta));
       this.filtersY = Array.from({ length: count }, () => new OneEuroFilter(minCutoff, beta));
       this.filtersZ = Array.from({ length: count }, () => new OneEuroFilter(minCutoff, beta));
@@ -149,12 +154,12 @@ export class LandmarkSmoother {
  */
 export class BlendshapeSmoother {
   private filters = new Map<string, OneEuroFilter>();
-  private smoothingStrength = 0.5;
+  private smoothingStrength = 0.35;
 
   setSmoothing(strength: number): void {
     this.smoothingStrength = Math.min(1, Math.max(0, strength));
-    const minCutoff = 5.0 - this.smoothingStrength * 3.8;
-    const beta = 0.12 - this.smoothingStrength * 0.09;
+    const minCutoff = 6.5 - this.smoothingStrength * 4.5;
+    const beta = 25.0 - this.smoothingStrength * 15.0;
     for (const f of this.filters.values()) {
       f.setParams(minCutoff, beta);
     }
@@ -171,8 +176,8 @@ export class BlendshapeSmoother {
       return raw;
     }
     const result: Record<string, number> = {};
-    const minCutoff = 5.0 - this.smoothingStrength * 3.8;
-    const beta = 0.12 - this.smoothingStrength * 0.09;
+    const minCutoff = 6.5 - this.smoothingStrength * 4.5;
+    const beta = 25.0 - this.smoothingStrength * 15.0;
     for (const [key, val] of Object.entries(raw)) {
       let f = this.filters.get(key);
       if (!f) {

@@ -19,6 +19,10 @@ export interface TrackerInitInfo {
   webGpuSupported: boolean;
 }
 
+export type VideoDetectOutcome =
+  | { status: 'unchanged' }
+  | { status: 'updated'; result: FaceLandmarkerResult };
+
 /**
  * Probes WebGPU support safely (per guide: Firefox Linux/Intel Mac/Android and
  * some Chrome Linux builds still fall back to WebGL/WASM).
@@ -58,9 +62,9 @@ export class FaceTracker {
         numFaces: 1, // Built-in MediaPipe temporal smoothing activates when numFaces === 1
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
-        minFaceDetectionConfidence: 0.45,
-        minFacePresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
+        minFaceDetectionConfidence: 0.35,
+        minFacePresenceConfidence: 0.35,
+        minTrackingConfidence: 0.25,
       });
       this.delegate = 'GPU';
     } catch (gpuError) {
@@ -74,9 +78,9 @@ export class FaceTracker {
         numFaces: 1,
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
-        minFaceDetectionConfidence: 0.45,
-        minFacePresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
+        minFaceDetectionConfidence: 0.35,
+        minFacePresenceConfidence: 0.35,
+        minTrackingConfidence: 0.25,
       });
       this.delegate = 'CPU';
     }
@@ -89,14 +93,19 @@ export class FaceTracker {
 
   /**
    * Runs face detection on the UNMIRRORED HTMLVideoElement so *Left / *Right
-   * blendshapes stay anatomically accurate.
+   * blendshapes stay anatomically accurate. Returns `{ status: 'unchanged' }`
+   * on intermediate display refreshes (e.g. 60Hz/120Hz screens with a 30 FPS webcam)
+   * so callers keep rendering the active mask instead of hiding it.
    */
-  detectForVideo(video: HTMLVideoElement, timestampMs: number): FaceLandmarkerResult | null {
-    if (!this.videoLandmarker) return null;
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
-    if (video.currentTime === this.lastVideoTime) return null;
+  detectForVideo(video: HTMLVideoElement, timestampMs: number): VideoDetectOutcome {
+    if (!this.videoLandmarker) return { status: 'unchanged' };
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { status: 'unchanged' };
+    if (video.currentTime === this.lastVideoTime) return { status: 'unchanged' };
     this.lastVideoTime = video.currentTime;
-    return this.videoLandmarker.detectForVideo(video, timestampMs);
+    return {
+      status: 'updated',
+      result: this.videoLandmarker.detectForVideo(video, timestampMs),
+    };
   }
 
   /**

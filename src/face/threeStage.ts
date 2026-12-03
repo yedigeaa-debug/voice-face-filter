@@ -520,11 +520,30 @@ export class ThreeFaceStage {
     const arr = posAttr.array as Float32Array;
     const count = Math.min(landmarks.length, FACE_VERTEX_COUNT);
 
+    // Nose bridge / center anchor (landmark 168) for slight outward perimeter expansion
+    // so the mask fully covers the jawline and cheeks during fast head turns.
+    const anchor = landmarks[168] ?? landmarks[1];
+    const cx = (anchor.x - 0.5) * planeW;
+    const cy = (0.5 - anchor.y) * planeH;
+    const edgeWeights = this.topology.edgeWeights;
+
     for (let i = 0; i < count; i++) {
       const lm = landmarks[i];
-      arr[i * 3] = (lm.x - 0.5) * planeW;
-      arr[i * 3 + 1] = (0.5 - lm.y) * planeH;
-      arr[i * 3 + 2] = -lm.z * planeW * 0.85;
+      let x = (lm.x - 0.5) * planeW;
+      let y = (0.5 - lm.y) * planeH;
+      const z = -lm.z * planeW * 0.85;
+
+      // Expand outer perimeter vertices slightly (~5%) while keeping eyes/nose/mouth exact
+      const edgeFactor = 1 - edgeWeights[i]; // 1 at outer oval, 0 inside face
+      if (edgeFactor > 0) {
+        const expand = 1 + edgeFactor * 0.055;
+        x = cx + (x - cx) * expand;
+        y = cy + (y - cy) * expand;
+      }
+
+      arr[i * 3] = x;
+      arr[i * 3 + 1] = y;
+      arr[i * 3 + 2] = z;
     }
     posAttr.needsUpdate = true;
     this.faceGeometry.computeVertexNormals();

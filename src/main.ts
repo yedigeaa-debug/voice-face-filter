@@ -67,6 +67,12 @@ class VoiceFaceApp {
   private currentFps = 0;
   private lastUiTelemetryUpdate = 0;
 
+  // Persist latest tracked face across intermediate 60Hz/120Hz display refreshes
+  // and brief 1-2 frame motion-blur dips during fast head turns.
+  private lastLandmarks: Point3D[] | null = null;
+  private lastBlendshapes: BlendshapeMap = {};
+  private missedFaceFrames = 0;
+
   constructor() {
     this.stage = new ThreeFaceStage(this.canvas, this.settings);
     this.landmarkSmoother.setSmoothing(this.settings.smoothing);
@@ -283,6 +289,7 @@ class VoiceFaceApp {
         video: {
           width: { ideal: 1280 },
           height: { ideal: 720 },
+          frameRate: { ideal: 60 },
           facingMode: 'user',
         },
         audio: false,
@@ -317,27 +324,37 @@ class VoiceFaceApp {
     const tick = (now: number) => {
       requestAnimationFrame(tick);
 
-      let smoothedLandmarks: Point3D[] | null = null;
-      let blendshapes: BlendshapeMap = {};
-
       if (this.cameraStarted && this.trackerReady) {
-        const result = this.tracker.detectForVideo(this.video, now);
-        if (result && result.faceLandmarks && result.faceLandmarks.length > 0) {
-          const rawLandmarks = result.faceLandmarks[0] as Point3D[];
-          smoothedLandmarks = this.landmarkSmoother.filter(rawLandmarks, now);
+        const outcome = this.tracker.detectForVideo(this.video, now);
+        if (outcome.status === 'updated') {
+          const result = outcome.result;
+          if (result.faceLandmarks && result.faceLandmarks.length > 0) {
+            this.missedFaceFrames = 0;
+            const rawLandmarks = result.faceLandmarks[0] as Point3D[];
+            this.lastLandmarks = this.landmarkSmoother.filter(rawLandmarks, now);
 
-          const categories = result.faceBlendshapes?.[0]?.categories;
-          if (categories) {
-            const rawShapes: BlendshapeMap = {};
-            for (const c of categories) {
-              rawShapes[c.categoryName] = c.score;
+            const categories = result.faceBlendshapes?.[0]?.categories;
+            if (categories) {
+              const rawShapes: BlendshapeMap = {};
+              for (const c of categories) {
+                rawShapes[c.categoryName] = c.score;
+              }
+              this.lastBlendshapes = this.blendshapeSmoother.filter(rawShapes, now);
             }
-            blendshapes = this.blendshapeSmoother.filter(rawShapes, now);
+          } else {
+            // Brief 3-frame hold prevents flashing bare face during rapid motion blur
+            this.missedFaceFrames++;
+            if (this.missedFaceFrames > 3) {
+              this.lastLandmarks = null;
+              this.lastBlendshapes = {};
+              this.landmarkSmoother.reset();
+              this.blendshapeSmoother.reset();
+            }
           }
         }
       }
 
-      this.stage.renderFrame(smoothedLandmarks, blendshapes, this.video);
+      this.stage.renderFrame(this.lastLandmarks, this.lastBlendshapes, this.video);
 
       // Update FPS and blendshape telemetry at ~12 Hz so DOM updates stay lightweight
       this.frameCounter++;
@@ -354,14 +371,14 @@ class VoiceFaceApp {
         if (!this.cameraStarted) {
           faceEl.textContent = 'Camera Off';
           faceEl.classList.remove('locked');
-        } else if (smoothedLandmarks) {
+        } else if (this.lastLandmarks) {
           faceEl.textContent = 'Face Locked';
           faceEl.classList.add('locked');
         } else {
           faceEl.textContent = 'Searching Face...';
           faceEl.classList.remove('locked');
         }
-        this.updateBlendshapeMeters(blendshapes);
+        this.updateBlendshapeMeters(this.lastBlendshapes);
       }
     };
 
