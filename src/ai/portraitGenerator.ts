@@ -9,8 +9,8 @@ import { normalizeCharacterKey } from '../storage/portraitCache';
 export function buildPortraitPrompt(characterName: string): string {
   const sanitized = characterName.trim().slice(0, 120);
   return [
-    `front-facing symmetrical studio portrait of ${sanitized}`,
-    'stylized fictional character concept art',
+    `front-facing symmetrical studio portrait illustration of ${sanitized}`,
+    'stylized expressive character art',
     'looking directly at camera',
     'neutral relaxed expression',
     'even soft front studio lighting',
@@ -72,33 +72,51 @@ export async function generateCharacterPortrait(
   let imageUrl: string | undefined;
 
   if (config.provider === 'fal') {
-    const key = config.falApiKey.trim();
+    const key = config.falApiKey.trim().replace(/^(?:Key|Bearer)\s+/i, '');
     if (!key) {
       throw new Error(
-        'Add your fal.ai API key in the AI Generator panel (BYOK) or upload a local character image.'
+        'Add your fal.ai API key in the AI Studio tab (BYOK) or upload a local character image.'
       );
     }
 
-    const res = await fetch('https://fal.run/fal-ai/flux/schnell', {
-      method: 'POST',
-      headers: {
-        Authorization: `Key ${key}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        prompt,
-        image_size: { width: 512, height: 512 },
-        num_inference_steps: 4,
-        num_images: 1,
-        enable_safety_checker: true,
-        output_format: 'jpeg',
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch('https://fal.run/fal-ai/flux/schnell', {
+        method: 'POST',
+        headers: {
+          Authorization: `Key ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          prompt,
+          image_size: { width: 512, height: 512 },
+          num_inference_steps: 4,
+          num_images: 1,
+          enable_safety_checker: true,
+          output_format: 'jpeg',
+          sync_mode: true, // Returns inline base64 data URI directly (avoids image-CDN CORS)
+        }),
+      });
+    } catch (networkErr) {
+      const detail = networkErr instanceof Error ? networkErr.message : String(networkErr);
+      throw new Error(
+        `Network/CORS error reaching fal.ai (${detail}). If your browser blocks direct fal.run calls, switch Provider Mode to Custom Proxy URL (e.g. a free Cloudflare Worker).`
+      );
+    }
 
     const data = (await res.json().catch(() => ({}))) as FalImageResponse;
     if (!res.ok) {
+      const serverMsg =
+        typeof data.detail === 'string'
+          ? data.detail
+          : typeof data.error === 'string'
+            ? data.error
+            : JSON.stringify(data.detail ?? data.error ?? '');
+      const keyHint = !key.includes(':')
+        ? ' Note: fal.ai keys usually have the format key_id:key_secret.'
+        : '';
       throw new Error(
-        data.detail || data.error || `fal.ai request failed (HTTP ${res.status}). Check your API key.`
+        `fal.ai HTTP ${res.status}: ${serverMsg || 'Request rejected'}.${keyHint}`
       );
     }
 

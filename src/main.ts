@@ -182,21 +182,31 @@ class VoiceFaceApp {
       }
     });
 
-    // AI Studio BYOK Controls
-    const providerSelect = $('api-provider') as HTMLSelectElement;
-    providerSelect.addEventListener('change', () => {
-      this.toggleProviderFields(providerSelect.value as ApiProvider);
-    });
-
-    $('btn-save-api').addEventListener('click', () => {
+    // AI Studio BYOK Controls (auto-save on every edit so pasted keys work immediately)
+    const persistApiInputs = (showConfirmation = false) => {
       const provider = ($('api-provider') as HTMLSelectElement).value as ApiProvider;
       const falApiKey = ($('fal-api-key') as HTMLInputElement).value.trim();
       const proxyUrl = ($('proxy-url') as HTMLInputElement).value.trim();
       const proxyAuthToken = ($('proxy-token') as HTMLInputElement).value.trim();
       this.apiConfig = { provider, falApiKey, proxyUrl, proxyAuthToken };
       saveApiConfig(this.apiConfig);
-      this.showToast('AI generator settings saved locally in your browser.');
+      if (showConfirmation) {
+        this.showToast('AI generator settings saved locally in your browser.');
+      }
+    };
+
+    const providerSelect = $('api-provider') as HTMLSelectElement;
+    providerSelect.addEventListener('change', () => {
+      this.toggleProviderFields(providerSelect.value as ApiProvider);
+      persistApiInputs(false);
     });
+
+    for (const id of ['fal-api-key', 'proxy-url', 'proxy-token']) {
+      $(id).addEventListener('input', () => persistApiInputs(false));
+      $(id).addEventListener('change', () => persistApiInputs(false));
+    }
+
+    $('btn-save-api').addEventListener('click', () => persistApiInputs(true));
 
     document.querySelectorAll<HTMLButtonElement>('#quick-prompts .chip-btn').forEach((chip) => {
       chip.addEventListener('click', () => {
@@ -248,13 +258,20 @@ class VoiceFaceApp {
     });
 
     // Global Keyboard Shortcuts (ignore when typing in an input)
+    let spacePressedAt = 0;
     window.addEventListener('keydown', (e) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault();
-        this.voice.togglePushToTalk();
+        if (!this.voice.getIsListening()) {
+          spacePressedAt = performance.now();
+          this.voice.startListening();
+        } else {
+          spacePressedAt = 0;
+          this.voice.stopListening();
+        }
       } else if (e.key === 'h' || e.key === 'H') {
         e.preventDefault();
         this.setCleanFeedMode(!this.settings.cleanFeedMode);
@@ -264,6 +281,17 @@ class VoiceFaceApp {
         if (preset) {
           this.selectPreset(preset.id);
           this.showToast(`Switched to ${preset.name}`);
+        }
+      }
+    });
+
+    // Support hold-Space-to-talk (release stops & commits spoken command)
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Space' && spacePressedAt > 0) {
+        const heldMs = performance.now() - spacePressedAt;
+        spacePressedAt = 0;
+        if (heldMs >= 350 && this.voice.getIsListening()) {
+          this.voice.stopListening();
         }
       }
     });
@@ -556,8 +584,18 @@ class VoiceFaceApp {
     $('active-dot').classList.add('generating');
     this.showToast(`Generating "${query}" portrait via FLUX.1 [schnell]...`);
 
+    // Always read latest form inputs so a newly pasted API key works even before clicking Save
+    const liveConfig: ApiConfig = {
+      provider: ($('api-provider') as HTMLSelectElement).value as ApiProvider,
+      falApiKey: ($('fal-api-key') as HTMLInputElement).value.trim(),
+      proxyUrl: ($('proxy-url') as HTMLInputElement).value.trim(),
+      proxyAuthToken: ($('proxy-token') as HTMLInputElement).value.trim(),
+    };
+    this.apiConfig = liveConfig;
+    saveApiConfig(liveConfig);
+
     try {
-      const record = await generateCharacterPortrait(query, this.apiConfig, (img) =>
+      const record = await generateCharacterPortrait(query, liveConfig, (img) =>
         this.tracker.extractPortraitUvs(img)
       );
       await saveCachedPortrait(record);
@@ -683,7 +721,7 @@ class VoiceFaceApp {
       pttLabel.textContent = 'Push to Talk';
     }
 
-    if (detail && (state === 'error' || state === 'unsupported')) {
+    if (detail) {
       this.showToast(detail, state === 'error');
     }
   }
@@ -710,7 +748,7 @@ class VoiceFaceApp {
     }
     this.toastTimer = window.setTimeout(() => {
       el.classList.add('hidden');
-    }, 4200);
+    }, isError ? 8500 : 4500);
   }
 }
 

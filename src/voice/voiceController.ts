@@ -29,7 +29,6 @@ interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   maxAlternatives: number;
-  processLocally?: boolean;
   onstart: (() => void) | null;
   onend: (() => void) | null;
   onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
@@ -41,7 +40,6 @@ interface SpeechRecognitionLike {
 
 interface SpeechRecognitionConstructor {
   new (): SpeechRecognitionLike;
-  available?: (opts: { langs: string[]; processLocally?: boolean }) => Promise<string>;
 }
 
 const TRIGGER_REGEX =
@@ -138,7 +136,8 @@ export class VoiceController {
   private callbacks: VoiceControllerCallbacks;
   private handsFreeMode = false;
   private isListening = false;
-  private localProcessingAvailable = false;
+  private lastTranscript = '';
+  private firedCommandThisSession = false;
 
   constructor(callbacks: VoiceControllerCallbacks) {
     this.callbacks = callbacks;
@@ -158,29 +157,16 @@ export class VoiceController {
       return { supported: false, localOnDevice: false };
     }
 
-    // Safely check on-device speech recognition (Chrome 139+ / Edge 139+)
-    if (typeof this.SpeechCtor.available === 'function') {
-      try {
-        const status = await this.SpeechCtor.available({
-          langs: ['en-US'],
-          processLocally: true,
-        });
-        this.localProcessingAvailable = status === 'available';
-      } catch {
-        this.localProcessingAvailable = false;
-      }
-    }
-
     this.callbacks.onStateChange('idle');
-    return { supported: true, localOnDevice: this.localProcessingAvailable };
+    return { supported: true, localOnDevice: false };
   }
 
   isSupported(): boolean {
     return this.SpeechCtor !== null;
   }
 
-  isLocalOnDevice(): boolean {
-    return this.localProcessingAvailable;
+  getIsListening(): boolean {
+    return this.isListening;
   }
 
   setHandsFreeMode(enabled: boolean): void {
@@ -189,6 +175,25 @@ export class VoiceController {
       this.startListening();
     } else if (this.isListening) {
       this.stopListening();
+    }
+  }
+
+  private dispatchTranscript(transcript: string): void {
+    const trimmed = transcript.trim();
+    if (!trimmed) return;
+
+    const cmd = parseVoiceCommand(trimmed, this.handsFreeMode);
+    if (cmd) {
+      this.firedCommandThisSession = true;
+      this.lastTranscript = '';
+      this.callbacks.onCommand(cmd);
+    } else if (this.handsFreeMode) {
+      this.callbacks.onStateChange(
+        'listening',
+        `Heard "${trimmed}" — start with "Hey Filter, ..." or use Push to Talk.`
+      );
+    } else {
+      this.callbacks.onStateChange('idle', `Heard "${trimmed}"`);
     }
   }
 
@@ -205,62 +210,89 @@ export class VoiceController {
     rec.interimResults = true;
     rec.maxAlternatives = 1;
 
-    if (this.localProcessingAvailable) {
-      try {
-        rec.processLocally = true;
-      } catch {
-        // Ignore if browser rejects local mode assignment
-      }
-    }
+    this.lastTranscript = '';
+    this.firedCommandThisSession = false;
 
     rec.onstart = () => {
       this.isListening = true;
       this.callbacks.onStateChange(
         'listening',
-        this.handsFreeMode ? 'Say "Hey Filter, turn me into..."' : 'Listening... speak a character'
+        this.handsFreeMode
+          ? 'Hands-free active — say "Hey Filter, turn me into..."'
+          : 'Listening... speak a character name'
       );
     };
 
     rec.onresult = (event: SpeechRecognitionEventLike) => {
-      let interim = '';
+      let fullInterim = '';
+      let finalChunk = '';
+
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
         const transcript = res[0]?.transcript ?? '';
         if (res.isFinal) {
-          this.callbacks.onInterimTranscript('');
-          const cmd = parseVoiceCommand(transcript, this.handsFreeMode);
-          if (cmd) {
-            this.callbacks.onCommand(cmd);
-          } else if (!this.handsFreeMode && transcript.trim()) {
-            this.callbacks.onStateChange('idle', `Heard "${transcript.trim()}"`);
-          }
+          finalChunk += ` ${transcript}`;
         } else {
-          interim += transcript;
+          fullInterim += transcript;
         }
       }
-      if (interim) {
-        this.callbacks.onInterimTranscript(interim.trim());
+
+      if (finalChunk.trim()) {
+        this.callbacks.onInterimTranscript('');
+        this.dispatchTranscript(finalChunk);
+        // In Push-to-Talk mode, stop immediately once we have a final command
+        if (!this.handsFreeMode) {
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+        }
+      } else if (fullInterim.trim()) {
+        this.lastTranscript = fullInterim.trim();
+        this.callbacks.onInterimTranscript(this.lastTranscript);
       }
     };
 
     rec.onerror = (event: SpeechRecognitionErrorEventLike) => {
       this.isListening = false;
-      if (event.error === 'no-speech' || event.error === 'aborted') {
+      if (event.error === 'aborted') {
         this.callbacks.onStateChange('idle');
         return;
       }
+      if (event.error === 'no-speech') {
+        if (!this.handsFreeMode) {
+          this.callbacks.onStateChange(
+            'error',
+            'No speech heard — check browser mic permissions or type in the bar below.'
+          );
+        } else {
+          this.callbacks.onStateChange('idle');
+        }
+        return;
+      }
       const message =
-        event.error === 'not-allowed'
-          ? 'Microphone permission blocked — allow mic access in browser settings.'
-          : `Voice error: ${event.error}`;
+        event.error === 'not-allowed' || event.error === 'service-not-allowed'
+          ? 'Microphone permission blocked — allow mic access in browser/macOS settings.'
+          : event.error === 'network'
+            ? 'Browser speech service network error — try Chrome/Safari or type in the bar below.'
+            : `Voice error: ${event.error}`;
       this.callbacks.onStateChange('error', message);
     };
 
     rec.onend = () => {
       this.isListening = false;
       this.callbacks.onInterimTranscript('');
+
+      // Important for macOS Chrome/Safari: if recognition stops before emitting isFinal,
+      // still execute the last heard interim transcript so speech never gets dropped!
+      if (!this.firedCommandThisSession && this.lastTranscript.trim()) {
+        const pending = this.lastTranscript;
+        this.lastTranscript = '';
+        this.dispatchTranscript(pending);
+      }
+
       if (this.handsFreeMode) {
-        // Keep wake-word listener alive cleanly
         window.setTimeout(() => {
           if (this.handsFreeMode && !this.isListening) {
             this.startListening();
@@ -274,9 +306,10 @@ export class VoiceController {
     this.recognition = rec;
     try {
       rec.start();
-    } catch {
+    } catch (err) {
       this.isListening = false;
-      this.callbacks.onStateChange('idle');
+      const msg = err instanceof Error ? err.message : 'Could not start speech recognition';
+      this.callbacks.onStateChange('error', msg);
     }
   }
 
