@@ -1,0 +1,191 @@
+import type { ApiConfig, PortraitRecord } from '../types';
+import { normalizeCharacterKey } from '../storage/portraitCache';
+
+/**
+ * Formats a casual spoken character request into a clean, centered, front-facing
+ * stylized character portrait prompt so MediaPipe landmark alignment succeeds reliably
+ * and responsible-design guardrails bias toward fictional/stylized characters.
+ */
+export function buildPortraitPrompt(characterName: string): string {
+  const sanitized = characterName.trim().slice(0, 120);
+  return [
+    `front-facing symmetrical studio portrait of ${sanitized}`,
+    'stylized fictional character concept art',
+    'looking directly at camera',
+    'neutral relaxed expression',
+    'even soft front studio lighting',
+    'centered head and shoulders filling frame',
+    'clean solid neutral background',
+    'sharp focus, high detail',
+  ].join(', ');
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Failed to encode portrait image'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function fetchImageAsDataUrl(url: string): Promise<string> {
+  if (url.startsWith('data:image/')) return url;
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Could not download generated portrait (HTTP ${response.status})`);
+  }
+  const blob = await response.blob();
+  return blobToDataUrl(blob);
+}
+
+export function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode portrait image'));
+    img.src = dataUrl;
+  });
+}
+
+interface FalImageResponse {
+  images?: Array<{ url?: string; content_type?: string }>;
+  image?: { url?: string };
+  url?: string;
+  imageUrl?: string;
+  detail?: string;
+  error?: string;
+}
+
+/**
+ * Generates a single character portrait via FLUX.1 [schnell] (BYOK fal.ai or
+ * user-supplied Cloudflare Worker / Replicate proxy), extracts exact face UV
+ * coordinates using MediaPipe IMAGE mode, and returns a cache-ready PortraitRecord.
+ */
+export async function generateCharacterPortrait(
+  characterName: string,
+  config: ApiConfig,
+  extractUvs: (img: HTMLImageElement) => Promise<number[] | null>
+): Promise<PortraitRecord> {
+  const prompt = buildPortraitPrompt(characterName);
+  let imageUrl: string | undefined;
+
+  if (config.provider === 'fal') {
+    const key = config.falApiKey.trim();
+    if (!key) {
+      throw new Error(
+        'Add your fal.ai API key in the AI Generator panel (BYOK) or upload a local character image.'
+      );
+    }
+
+    const res = await fetch('https://fal.run/fal-ai/flux/schnell', {
+      method: 'POST',
+      headers: {
+        Authorization: `Key ${key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        prompt,
+        image_size: { width: 512, height: 512 },
+        num_inference_steps: 4,
+        num_images: 1,
+        enable_safety_checker: true,
+        output_format: 'jpeg',
+      }),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as FalImageResponse;
+    if (!res.ok) {
+      throw new Error(
+        data.detail || data.error || `fal.ai request failed (HTTP ${res.status}). Check your API key.`
+      );
+    }
+
+    imageUrl = data.images?.[0]?.url ?? data.image?.url ?? data.url;
+  } else {
+    const proxyUrl = config.proxyUrl.trim();
+    if (!proxyUrl) {
+      throw new Error('Enter your Cloudflare Worker or custom proxy URL in AI Generator settings.');
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (config.proxyAuthToken.trim()) {
+      headers.Authorization = `Bearer ${config.proxyAuthToken.trim()}`;
+    }
+
+    const res = await fetch(proxyUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        character: characterName.trim(),
+        prompt,
+        width: 512,
+        height: 512,
+      }),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as FalImageResponse;
+    if (!res.ok) {
+      throw new Error(data.detail || data.error || `Proxy request failed (HTTP ${res.status}).`);
+    }
+
+    imageUrl = data.images?.[0]?.url ?? data.image?.url ?? data.imageUrl ?? data.url;
+  }
+
+  if (!imageUrl) {
+    throw new Error('Image API responded without an image URL.');
+  }
+
+  const imageDataUrl = await fetchImageAsDataUrl(imageUrl);
+  const imgEl = await loadImageElement(imageDataUrl);
+  const sourceUvs = await extractUvs(imgEl);
+
+  const key = normalizeCharacterKey(characterName);
+  return {
+    id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+    key,
+    displayName: toTitleCase(characterName),
+    prompt,
+    imageDataUrl,
+    sourceUvs,
+    createdAt: Date.now(),
+    source: 'ai',
+  };
+}
+
+/**
+ * Allows testing full portrait-to-face-mesh wrapping for free with any local image file.
+ */
+export async function importLocalPortraitFile(
+  file: File,
+  extractUvs: (img: HTMLImageElement) => Promise<number[] | null>
+): Promise<PortraitRecord> {
+  const imageDataUrl = await blobToDataUrl(file);
+  const imgEl = await loadImageElement(imageDataUrl);
+  const sourceUvs = await extractUvs(imgEl);
+
+  const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Custom Portrait';
+  const key = normalizeCharacterKey(baseName);
+
+  return {
+    id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+    key,
+    displayName: toTitleCase(baseName),
+    prompt: 'Uploaded local portrait',
+    imageDataUrl,
+    sourceUvs,
+    createdAt: Date.now(),
+    source: 'upload',
+  };
+}
+
+function toTitleCase(input: string): string {
+  return input
+    .trim()
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
+    .join(' ');
+}
