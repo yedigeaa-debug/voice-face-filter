@@ -71,8 +71,54 @@ class NeuralPortraitEngine:
 
         return trt_cfg if has_trt else onnx_cfg
 
+    def _install_non_cuda_shims(self) -> None:
+        """
+        Upstream FasterLivePortrait calls torch.cuda.current_device(),
+        torch.cuda.current_stream(), and torch.cuda.nvtx.range_push/pop even
+        when running ONNX Runtime on Apple Silicon macOS (CoreML/CPU).
+        Provide safe no-op shims when CUDA is unavailable.
+        """
+        import torch
+
+        if torch.cuda.is_available():
+            return
+
+        class _DummyCudaStream:
+            cuda_stream = 0
+
+        torch.cuda.current_device = lambda: "cpu"  # type: ignore[assignment]
+        torch.cuda.current_stream = lambda *args, **kwargs: _DummyCudaStream()  # type: ignore[assignment]
+        if hasattr(torch.cuda, "nvtx"):
+            torch.cuda.nvtx.range_push = lambda *args, **kwargs: 0  # type: ignore[assignment]
+            torch.cuda.nvtx.range_pop = lambda *args, **kwargs: 0  # type: ignore[assignment]
+
+        # On macOS Apple Silicon, FasterLivePortrait's 3D GridSample ops split
+        # warping_spade.onnx into 32 CoreML<->CPU partitions, making CoreML ~2x
+        # slower than tuned multi-threaded CPUExecutionProvider.
+        if sys.platform == "darwin" and os.getenv("FLP_USE_COREML", "0") != "1":
+            import onnxruntime as ort
+
+            orig_session = ort.InferenceSession
+            if not getattr(orig_session, "_vff_mac_tuned", False):
+                class _MacTunedSession(orig_session):  # type: ignore[misc,valid-type]
+                    _vff_mac_tuned = True
+
+                    def __init__(self, path, *args, **kwargs):
+                        opts = kwargs.get("sess_options") or ort.SessionOptions()
+                        opts.intra_op_num_threads = max(1, (os.cpu_count() or 8) - 1)
+                        opts.graph_optimization_level = (
+                            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                        )
+                        kwargs["sess_options"] = opts
+                        kwargs["providers"] = ["CPUExecutionProvider"]
+                        super().__init__(path, *args, **kwargs)
+
+                ort.InferenceSession = _MacTunedSession  # type: ignore[misc]
+
     def _init_pipeline(self) -> None:
         from omegaconf import OmegaConf
+
+        self._install_non_cuda_shims()
 
         # FasterLivePortrait configs reference ./checkpoints relative to its repo root
         prev_cwd = Path.cwd()
@@ -149,7 +195,6 @@ class NeuralPortraitEngine:
                 self._pipe.src_imgs[0],
                 self._pipe.src_infos[0],
                 first_frame=self._first_frame,
-                realtime=True,
             )
         except Exception as exc:
             return bgr_frame, f"Inference error: {exc}"
