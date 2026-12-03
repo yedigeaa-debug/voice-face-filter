@@ -39,6 +39,14 @@
         </div>
 
         <div class="topbar-actions">
+          <button
+            type="button"
+            class="btn-ghost"
+            id="btn-engine-mode"
+            title="Switch between Browser WebGL and Local Neural GPU Server (127.0.0.1:8765)"
+          >
+            Engine: Browser
+          </button>
           <button type="button" class="btn-ghost" id="btn-mirror" title="Toggle mirrored selfie display">
             Mirror: On
           </button>
@@ -56,6 +64,11 @@
         <!-- Camera Stage -->
         <section class="stage-container" id="stage-container">
           <canvas id="render-canvas" class="render-canvas"></canvas>
+          <img
+            id="neural-stream"
+            class="neural-stream hidden"
+            alt="Live Local Neural Camera Stream"
+          />
 
           <!-- Floating Active Character Pill -->
           <div class="stage-hud-top" id="stage-hud-top">

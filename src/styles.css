@@ -212,10 +212,22 @@ select:focus-visible {
   justify-content: center;
 }
 
-.render-canvas {
+.render-canvas,
+.neural-stream {
   width: 100%;
   height: 100%;
   display: block;
+}
+
+.neural-stream {
+  object-fit: cover;
+  background: #03050a;
+}
+
+.btn-ghost.neural-active {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.5);
+  color: #86efac;
 }
 
 /* Stage Top HUD */

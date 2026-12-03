@@ -40,10 +40,28 @@ function $(id: string): HTMLElement {
   return el;
 }
 
+const LOCAL_NEURAL_URL = 'http://127.0.0.1:8765';
+
+interface LocalHealthResponse {
+  ok: boolean;
+  engine: string;
+  fps: number;
+  activeCharacter: string;
+  passthrough: boolean;
+  mirrored: boolean;
+  warning?: string;
+  transcriber?: string;
+  cached?: Array<{ key: string; name: string; fileName: string; imageUrl: string }>;
+}
+
 class VoiceFaceApp {
   private video = $('webcam-video') as HTMLVideoElement;
   private canvas = $('render-canvas') as HTMLCanvasElement;
+  private neuralStreamImg = $('neural-stream') as HTMLImageElement;
   private appShell = $('app');
+
+  private localNeuralActive = false;
+  private localPollTimer: number | null = null;
 
   private tracker = new FaceTracker();
   private stage: ThreeFaceStage;
@@ -89,14 +107,30 @@ class VoiceFaceApp {
         btn.textContent = `Hey Filter: ${enabled ? 'On' : 'Off'}`;
         btn.classList.toggle('active', enabled);
       },
+      shouldPreferWhisperMic: () => {
+        if (this.localNeuralActive) return true;
+        const falKey = ($('fal-api-key') as HTMLInputElement).value.trim();
+        return falKey.length > 10;
+      },
+      handleWhisperRecording: async (blob) => {
+        if (this.localNeuralActive) {
+          await this.sendVoiceToLocalNeural(blob);
+          return;
+        }
+        const liveConfig = this.readLiveApiConfig();
+        const text = await transcribeAudioWithFal(blob, liveConfig);
+        if (!text) {
+          this.showToast('Whisper heard silence — speak clearly closer to your mic.', true);
+          return;
+        }
+        this.showToast(`Heard: "${text}"`);
+        const parsed = parseVoiceCommand(text, false);
+        if (parsed) {
+          await this.executeCharacterQuery(parsed.characterQuery, parsed.isReset);
+        }
+      },
       transcribeAudioFallback: (blob) => {
-        const liveConfig: ApiConfig = {
-          provider: ($('api-provider') as HTMLSelectElement).value as ApiProvider,
-          falApiKey: ($('fal-api-key') as HTMLInputElement).value.trim(),
-          proxyUrl: ($('proxy-url') as HTMLInputElement).value.trim(),
-          proxyAuthToken: ($('proxy-token') as HTMLInputElement).value.trim(),
-        };
-        return transcribeAudioWithFal(blob, liveConfig);
+        return transcribeAudioWithFal(blob, this.readLiveApiConfig());
       },
     });
 
@@ -106,6 +140,7 @@ class VoiceFaceApp {
     this.syncApiControls();
     void this.refreshPortraitGallery();
     void this.initVoice();
+    void this.probeLocalNeuralServer(true);
 
     // Respect ?clean=1 URL parameter for instant OBS Browser Source Clean Feed
     const params = new URLSearchParams(window.location.search);
@@ -142,8 +177,25 @@ class VoiceFaceApp {
     $('btn-start-camera').addEventListener('click', () => void this.startCameraAndTracker());
 
     // Header Actions
+    $('btn-engine-mode').addEventListener('click', () => {
+      if (this.localNeuralActive) {
+        this.disableLocalNeuralMode();
+        this.showToast('Switched to Browser WebGL engine.');
+      } else {
+        void this.probeLocalNeuralServer(false);
+      }
+    });
+
     $('btn-mirror').addEventListener('click', () => {
-      this.updateSettings({ mirrored: !this.settings.mirrored });
+      const nextMirrored = !this.settings.mirrored;
+      this.updateSettings({ mirrored: nextMirrored });
+      if (this.localNeuralActive) {
+        void fetch(`${LOCAL_NEURAL_URL}/mirror`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mirrored: nextMirrored }),
+        }).catch(() => {});
+      }
     });
 
     $('btn-snapshot').addEventListener('click', () => this.takeSnapshot());
@@ -360,6 +412,7 @@ class VoiceFaceApp {
   private startRenderLoop(): void {
     const tick = (now: number) => {
       requestAnimationFrame(tick);
+      if (this.localNeuralActive) return;
 
       if (this.cameraStarted && this.trackerReady) {
         const outcome = this.tracker.detectForVideo(this.video, now);
@@ -522,6 +575,18 @@ class VoiceFaceApp {
   }
 
   private selectPreset(presetId: PresetId): void {
+    if (this.localNeuralActive) {
+      if (presetId === 'none') {
+        void this.executeCharacterQuery('none', true);
+      } else {
+        const preset = PRESETS.find((p) => p.id === presetId);
+        if (preset) {
+          void this.executeCharacterQuery(preset.name, false);
+        }
+      }
+      return;
+    }
+
     this.activeCharacter = { kind: 'preset', presetId };
     const params = getPresetShaderParams(presetId);
 
@@ -540,6 +605,25 @@ class VoiceFaceApp {
   }
 
   private async applyPortraitRecord(record: PortraitRecord): Promise<void> {
+    if (this.localNeuralActive) {
+      try {
+        await fetch(`${LOCAL_NEURAL_URL}/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: record.displayName,
+            imageDataUrl: record.imageDataUrl,
+          }),
+        });
+        $('active-character-label').textContent = record.displayName;
+        $('active-character-tag').textContent = 'NEURAL GPU';
+        $('active-dot').style.background = '#22c55e';
+      } catch (err) {
+        this.showToast(`Local neural swap failed: ${err instanceof Error ? err.message : err}`, true);
+      }
+      return;
+    }
+
     this.activeCharacter = { kind: 'portrait', record };
     this.updateSettings({
       cutoutEyes: false,
@@ -564,18 +648,203 @@ class VoiceFaceApp {
     void this.refreshPortraitGallery();
   }
 
+  private readLiveApiConfig(): ApiConfig {
+    const liveConfig: ApiConfig = {
+      provider: ($('api-provider') as HTMLSelectElement).value as ApiProvider,
+      falApiKey: ($('fal-api-key') as HTMLInputElement).value.trim(),
+      proxyUrl: ($('proxy-url') as HTMLInputElement).value.trim(),
+      proxyAuthToken: ($('proxy-token') as HTMLInputElement).value.trim(),
+    };
+    this.apiConfig = liveConfig;
+    saveApiConfig(liveConfig);
+    return liveConfig;
+  }
+
+  private async probeLocalNeuralServer(silent: boolean): Promise<void> {
+    try {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 900);
+      const res = await fetch(`${LOCAL_NEURAL_URL}/health`, { signal: controller.signal });
+      window.clearTimeout(timeout);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const health = (await res.json()) as LocalHealthResponse;
+      if (health.ok) {
+        this.enableLocalNeuralMode(health);
+        return;
+      }
+    } catch {
+      if (!silent) {
+        this.showToast(
+          'Local Neural server not running on 127.0.0.1:8765. Start it with: cd local-gpu && python server.py',
+          true
+        );
+      }
+    }
+  }
+
+  private enableLocalNeuralMode(health: LocalHealthResponse): void {
+    // Release browser webcam if currently active so Python has clean camera access
+    if (this.video.srcObject) {
+      const tracks = (this.video.srcObject as MediaStream).getTracks();
+      tracks.forEach((t) => t.stop());
+      this.video.srcObject = null;
+      this.cameraStarted = false;
+    }
+
+    this.localNeuralActive = true;
+    this.canvas.classList.add('hidden');
+    this.neuralStreamImg.classList.remove('hidden');
+    this.neuralStreamImg.src = `${LOCAL_NEURAL_URL}/stream?t=${Date.now()}`;
+    $('camera-overlay').classList.add('hidden');
+
+    const modeBtn = $('btn-engine-mode');
+    modeBtn.textContent = 'Engine: Local Neural';
+    modeBtn.classList.add('neural-active');
+
+    this.syncLocalHealthUi(health);
+    this.showToast(
+      `Connected to Local Neural Engine (${health.engine})! Speak or type any character.`
+    );
+
+    if (this.localPollTimer !== null) {
+      window.clearInterval(this.localPollTimer);
+    }
+    this.localPollTimer = window.setInterval(() => {
+      void this.pollLocalHealth();
+    }, 1200);
+  }
+
+  private disableLocalNeuralMode(): void {
+    this.localNeuralActive = false;
+    if (this.localPollTimer !== null) {
+      window.clearInterval(this.localPollTimer);
+      this.localPollTimer = null;
+    }
+    this.neuralStreamImg.src = '';
+    this.neuralStreamImg.classList.add('hidden');
+    this.canvas.classList.remove('hidden');
+
+    const modeBtn = $('btn-engine-mode');
+    modeBtn.textContent = 'Engine: Browser';
+    modeBtn.classList.remove('neural-active');
+
+    if (!this.cameraStarted) {
+      $('camera-overlay').classList.remove('hidden');
+    }
+  }
+
+  private async pollLocalHealth(): Promise<void> {
+    if (!this.localNeuralActive) return;
+    try {
+      const res = await fetch(`${LOCAL_NEURAL_URL}/health`);
+      if (!res.ok) throw new Error();
+      const health = (await res.json()) as LocalHealthResponse;
+      this.syncLocalHealthUi(health);
+    } catch {
+      this.disableLocalNeuralMode();
+      this.showToast('Local Neural server disconnected — switched back to Browser mode.', true);
+    }
+  }
+
+  private syncLocalHealthUi(health: LocalHealthResponse): void {
+    $('stat-fps').textContent = `${health.fps.toFixed(1)} FPS`;
+    $('stat-backend').textContent = `Neural · ${health.engine}`;
+    const faceEl = $('stat-face');
+    faceEl.textContent = health.warning ? 'Check Camera' : 'Neural Live';
+    faceEl.classList.toggle('locked', !health.warning);
+
+    $('active-character-label').textContent = health.activeCharacter;
+    $('active-character-tag').textContent = health.passthrough ? 'PASSTHROUGH' : 'NEURAL GPU';
+    $('active-dot').style.background = health.passthrough ? '#94a3b8' : '#22c55e';
+  }
+
+  private async sendVoiceToLocalNeural(blob: Blob): Promise<void> {
+    const liveConfig = this.readLiveApiConfig();
+    this.showToast('Transcribing voice & updating neural face...');
+    $('active-dot').classList.add('generating');
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': blob.type || 'audio/webm',
+      };
+      if (liveConfig.falApiKey) {
+        headers['X-Fal-Key'] = liveConfig.falApiKey;
+      }
+      const res = await fetch(`${LOCAL_NEURAL_URL}/voice`, {
+        method: 'POST',
+        headers,
+        body: blob,
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        transcript?: string;
+        character?: string;
+        fromCache?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Local server HTTP ${res.status}`);
+      }
+      if (!data.transcript) {
+        this.showToast('Heard silence — speak closer to your mic.', true);
+        return;
+      }
+      const tag = data.fromCache ? 'cached $0' : 'FLUX.1 schnell';
+      this.showToast(`Heard "${data.transcript}" → ${data.character} (${tag})`);
+      void this.pollLocalHealth();
+    } finally {
+      $('active-dot').classList.remove('generating');
+    }
+  }
+
   /**
    * Decoupled async voice/text command router:
-   * 1. Reset -> original camera
-   * 2. Built-in preset match -> instant $0 switch
-   * 3. IndexedDB cache hit -> instant $0 switch
-   * 4. Cache miss -> async FLUX.1 [schnell] generation (never freezes 30-60 FPS loop!)
+   * - In Local Neural mode: sends directly to http://127.0.0.1:8765/character
+   * - In Browser WebGL mode: preset -> IndexedDB cache -> FLUX.1 [schnell]
    */
   private async executeCharacterQuery(
     query: string,
     isReset: boolean,
     forceRegenerate = false
   ): Promise<void> {
+    if (this.localNeuralActive) {
+      const liveConfig = this.readLiveApiConfig();
+      this.isGenerating = true;
+      $('active-dot').classList.add('generating');
+      this.showToast(
+        isReset ? 'Resetting to original camera...' : `Transforming into "${query}" on Local Neural engine...`
+      );
+      try {
+        const res = await fetch(`${LOCAL_NEURAL_URL}/character`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query,
+            reset: isReset,
+            forceRegenerate,
+            falKey: liveConfig.falApiKey,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          character?: string;
+          fromCache?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `Local neural server HTTP ${res.status}`);
+        }
+        const tag = isReset ? 'passthrough' : data.fromCache ? 'cached $0' : 'FLUX.1 schnell';
+        this.showToast(`Live Neural: ${data.character} (${tag})`);
+        void this.pollLocalHealth();
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : 'Local neural switch failed', true);
+      } finally {
+        this.isGenerating = false;
+        $('active-dot').classList.remove('generating');
+      }
+      return;
+    }
+
     if (isReset) {
       this.selectPreset('none');
       this.showToast('Filter cleared — back to original camera.');
@@ -609,15 +878,7 @@ class VoiceFaceApp {
     $('active-dot').classList.add('generating');
     this.showToast(`Generating "${query}" portrait via FLUX.1 [schnell]...`);
 
-    // Always read latest form inputs so a newly pasted API key works even before clicking Save
-    const liveConfig: ApiConfig = {
-      provider: ($('api-provider') as HTMLSelectElement).value as ApiProvider,
-      falApiKey: ($('fal-api-key') as HTMLInputElement).value.trim(),
-      proxyUrl: ($('proxy-url') as HTMLInputElement).value.trim(),
-      proxyAuthToken: ($('proxy-token') as HTMLInputElement).value.trim(),
-    };
-    this.apiConfig = liveConfig;
-    saveApiConfig(liveConfig);
+    const liveConfig = this.readLiveApiConfig();
 
     try {
       const record = await generateCharacterPortrait(query, liveConfig, (img) =>

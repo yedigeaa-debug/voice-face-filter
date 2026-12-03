@@ -10,7 +10,21 @@ Unlike the zero-install browser UV mask (Track 1), this neural engine animates t
 2. **Async Voice & Portrait Thread (`voice_worker.py` + `portrait_gen.py`)**: Press **`V`** (or **`Space`**) in the video window—or type any character in your terminal—to transcribe speech (`pywhispercpp` on Apple Silicon / `faster-whisper` on NVIDIA CUDA / `fal-ai/wizper` automatic cloud fallback), check `./character_cache/` (`$0` instant repeat switches), and on a cache miss fetch a fresh studio portrait from **FLUX.1 [schnell]** (`~$0.003`/image).
 3. **Virtual Camera Output (`--virtual-cam`)**: Streams every rendered BGR frame via `pyvirtualcam` straight into Zoom, Discord, Microsoft Teams, or Google Meet.
 
-## Quick Start (macOS Apple Silicon)
+## Quick Start (Unified Webpage Mode — Recommended!)
+
+Instead of opening a separate desktop window, run `server.py` and open the **VoiceFace Studio webpage** (`npm run dev` or your live GitHub Pages URL). The webpage auto-connects to `http://127.0.0.1:8765`, streams the photorealistic neural feed directly inside the studio stage, and routes your Push-to-Talk voice & text commands straight to the neural engine:
+
+```bash
+cd local-gpu
+source .venv/bin/activate
+python server.py --character "barack obama"
+```
+
+- Uses **`--engine faceswap`** (`inswapper_128.onnx` + `buffalo_l` on Apple Silicon CoreML) by default for fast real-time photorealistic face replacement on Mac.
+- Pass **`--engine liveportrait`** if you have an NVIDIA CUDA/TensorRT GPU and want full-head portrait animation.
+- Pass **`--virtual-cam`** to also stream straight into OBS Virtual Camera (Zoom / Discord / Meet).
+
+## Standalone Desktop Setup (macOS Apple Silicon)
 
 ```bash
 cd local-gpu

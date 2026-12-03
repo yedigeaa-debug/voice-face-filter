@@ -129,6 +129,8 @@ export interface VoiceControllerCallbacks {
   onInterimTranscript: (text: string) => void;
   onCommand: (command: VoiceCommandResult) => void;
   onHandsFreeChange?: (enabled: boolean) => void;
+  shouldPreferWhisperMic?: () => boolean;
+  handleWhisperRecording?: (audioBlob: Blob) => Promise<void>;
   transcribeAudioFallback?: (audioBlob: Blob) => Promise<string>;
 }
 
@@ -148,6 +150,8 @@ export class VoiceController {
   private micStream: MediaStream | null = null;
   private recordedChunks: Blob[] = [];
   private autoStopTimer: number | null = null;
+  private levelRaf: number | null = null;
+  private audioCtx: AudioContext | null = null;
 
   constructor(callbacks: VoiceControllerCallbacks) {
     this.callbacks = callbacks;
@@ -238,7 +242,11 @@ export class VoiceController {
   startListening(): void {
     if (this.isListening) return;
 
-    if (this.useWhisperFallback || !this.SpeechCtor) {
+    const preferWhisper = Boolean(
+      !this.handsFreeMode && this.callbacks.shouldPreferWhisperMic?.()
+    );
+
+    if (preferWhisper || this.useWhisperFallback || !this.SpeechCtor) {
       void this.startWhisperRecording();
       return;
     }
@@ -376,7 +384,7 @@ export class VoiceController {
   }
 
   private async startWhisperRecording(): Promise<void> {
-    if (!this.callbacks.transcribeAudioFallback) {
+    if (!this.callbacks.handleWhisperRecording && !this.callbacks.transcribeAudioFallback) {
       this.callbacks.onStateChange('unsupported', 'Use the text command bar below.');
       return;
     }
@@ -415,6 +423,19 @@ export class VoiceController {
         const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
         this.callbacks.onStateChange('processing', 'Transcribing voice via Whisper...');
 
+        if (this.callbacks.handleWhisperRecording) {
+          void this.callbacks
+            .handleWhisperRecording(blob)
+            .then(() => {
+              this.callbacks.onStateChange('idle');
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : 'Voice command failed';
+              this.callbacks.onStateChange('error', msg);
+            });
+          return;
+        }
+
         void this.callbacks
           .transcribeAudioFallback!(blob)
           .then((text) => {
@@ -435,18 +456,47 @@ export class VoiceController {
       this.isListening = true;
       recorder.start();
 
+      // Live WebAudio level bar so the user sees mic input moving in real time
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          this.audioCtx = new AudioCtx();
+          const source = this.audioCtx.createMediaStreamSource(this.micStream);
+          const analyser = this.audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          const updateMeter = () => {
+            if (!this.isListening) return;
+            analyser.getByteTimeDomainData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) {
+              const v = (data[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / data.length);
+            const bars = Math.min(8, Math.max(1, Math.round(rms * 38)));
+            const meter = '█'.repeat(bars) + '░'.repeat(8 - bars);
+            this.callbacks.onInterimTranscript(`🎤 [${meter}] Speak now — click Listening to send`);
+            this.levelRaf = requestAnimationFrame(updateMeter);
+          };
+          this.levelRaf = requestAnimationFrame(updateMeter);
+        }
+      } catch {
+        this.callbacks.onInterimTranscript('🎤 Recording voice... click Listening to send');
+      }
+
       this.callbacks.onStateChange(
         'listening',
-        'Recording (Whisper Mic)... speak now, then click Stop (or release Space)'
+        'Recording (Whisper Mic)... speak now, then click Listening (or release Space)'
       );
-      this.callbacks.onInterimTranscript('🎤 Recording voice... click Listening to send');
 
-      // Safety auto-stop at 7 seconds so clips stay fast & tiny
+      // Safety auto-stop at 6 seconds so clips stay fast
       this.autoStopTimer = window.setTimeout(() => {
         if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
           this.stopListening();
         }
-      }, 7000);
+      }, 6000);
     } catch (err) {
       this.isListening = false;
       this.cleanupMicStream();
@@ -456,6 +506,14 @@ export class VoiceController {
   }
 
   private cleanupMicStream(): void {
+    if (this.levelRaf !== null) {
+      cancelAnimationFrame(this.levelRaf);
+      this.levelRaf = null;
+    }
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
     if (this.autoStopTimer !== null) {
       window.clearTimeout(this.autoStopTimer);
       this.autoStopTimer = null;
