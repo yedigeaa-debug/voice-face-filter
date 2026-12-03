@@ -149,6 +149,7 @@ class NeuralPortraitEngine:
                 self._pipe.src_imgs[0],
                 self._pipe.src_infos[0],
                 first_frame=self._first_frame,
+                realtime=True,
             )
         except Exception as exc:
             return bgr_frame, f"Inference error: {exc}"

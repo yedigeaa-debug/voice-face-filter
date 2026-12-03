@@ -11,11 +11,18 @@ requests>=2.31.0
 python-dotenv>=1.0.1
 huggingface_hub>=0.25.0
 
-# Neural face animation (FasterLivePortrait ONNX runtime)
+# Neural face animation (FasterLivePortrait ONNX + PyTorch tensor helpers)
+torch>=2.2.0
+torchvision>=0.17.0
+torchgeometry>=0.1.2
+onnx>=1.16.0
 onnxruntime>=1.19.0
 insightface>=0.7.3
 mediapipe>=0.10.14
 albumentations>=1.4.0
+ffmpeg-python>=0.2.0
+munch>=4.0.0
+soundfile>=0.12.1
 
 # Voice capture & virtual camera output
 sounddevice>=0.4.7
